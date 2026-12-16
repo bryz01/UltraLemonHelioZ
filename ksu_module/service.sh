@@ -19,11 +19,17 @@ DEVICE_PROFILE="$MODDIR/config/device_profile.sh"
 EXTRA_CRCS="$MODDIR/config/extra_crcs.txt"
 
 # Defaults; overridable by config/device_profile.sh.
-EXPECTED_MODEL="SM-A155*"
+EXPECTED_MODELS=""
 EXPECTED_ONEUI_MAJOR="9"
 REQUIRE_ONEUI=1
+REQUIRE_MT6789=1
 
 [ -f "$DEVICE_PROFILE" ] && . "$DEVICE_PROFILE"
+
+# Back-compat: a profile defining only the legacy single-pattern variable.
+if [ -z "$EXPECTED_MODELS" ]; then
+    EXPECTED_MODELS="${EXPECTED_MODEL:-SM-A155* SM-A075*}"
+fi
 
 mkdir -p "$MODDIR" 2>/dev/null
 
@@ -42,13 +48,44 @@ getprop_first() {
     return 1
 }
 
+# The module writes fixed MT6789 MMIO addresses; never let a different SoC
+# past the gate even if the model pattern matches (e.g. future variants).
+check_soc() {
+    if [ "${REQUIRE_MT6789:-1}" != "1" ]; then
+        return 0
+    fi
+    SOC="$(getprop ro.board.platform 2>/dev/null) $(getprop ro.hardware 2>/dev/null)"
+    case "$SOC" in
+        *mt6789*|*MT6789*) return 0 ;;
+    esac
+    if grep -aq 'mt6789' /proc/device-tree/compatible 2>/dev/null; then
+        return 0
+    fi
+    log "SoC is not MT6789 (ro.board.platform/ro.hardware: ${SOC:-unknown})"
+    return 1
+}
+
 check_target() {
     MODEL="$(getprop_first ro.product.model ro.vendor.product.model ro.product.system.model)"
-    case "$MODEL" in
-        "")     log "device model property is empty"; return 1 ;;
-        $EXPECTED_MODEL) ;;
-        *)      log "unsupported device model: $MODEL"; return 1 ;;
-    esac
+    if [ -z "$MODEL" ]; then
+        log "device model property is empty"
+        return 1
+    fi
+
+    MODEL_MATCHED=0
+    for PAT in $EXPECTED_MODELS; do
+        case "$MODEL" in
+            $PAT) MODEL_MATCHED=1; break ;;
+        esac
+    done
+    if [ "$MODEL_MATCHED" != "1" ]; then
+        log "unsupported device model: $MODEL (supported: $EXPECTED_MODELS)"
+        return 1
+    fi
+
+    if ! check_soc; then
+        return 1
+    fi
 
     if [ "$REQUIRE_ONEUI" = "1" ]; then
         ONEUI="$(getprop_first \

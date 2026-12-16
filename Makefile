@@ -58,6 +58,33 @@ all:
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
 
+# Package the already-built overclock_mt6789.ko into a flashable KernelSU zip
+# (same layout CI produces). Build the .ko first:
+#   make KDIR=~/OSS/common WORKSPACE=~/OSS
+# then:
+#   make package
+KSU_ZIP ?= oc_mt6789_a155f_ksu.zip
+
+package:
+	@test -f overclock_mt6789.ko || { \
+	  echo "ERROR: overclock_mt6789.ko not found."; \
+	  echo "  Build it first:  make KDIR=<kernel-tree> WORKSPACE=<workspace>"; \
+	  echo "  (or download the built .ko from the CI workflow artifacts)"; \
+	  exit 1; }
+	@command -v zip >/dev/null 2>&1 || { echo "ERROR: zip not found in PATH"; exit 1; }
+	@rm -f $(KSU_ZIP)
+	@STAGE=$$(mktemp -d) && \
+	cp -r ksu_module/. "$$STAGE"/ && \
+	cp overclock_mt6789.ko "$$STAGE"/oc_mt6789.ko && \
+	chmod 0755 "$$STAGE"/bin/kopatch "$$STAGE"/customize.sh "$$STAGE"/service.sh \
+	  "$$STAGE"/apply_oc.sh "$$STAGE"/restore_oc.sh "$$STAGE"/verify.sh \
+	  "$$STAGE"/config/device_profile.sh && \
+	( cd "$$STAGE" && zip -qr "$(CURDIR)/$(KSU_ZIP)" . -x ".*" ) && \
+	rm -rf "$$STAGE"
+	@echo "Flashable KernelSU zip: $(KSU_ZIP)"
+	@ls -lh $(KSU_ZIP)
+	@python3 -c "import zipfile,sys; z=zipfile.ZipFile('$(KSU_ZIP)'); m=(z.getinfo('bin/kopatch').external_attr>>16)&0o777; print('bin/kopatch mode in zip:', oct(m)); sys.exit(0 if m&0o111 else 1)" 2>/dev/null || true
+
 install:
 	adb push overclock_mt6789.ko /data/local/tmp/
 	adb shell su -c "insmod /data/local/tmp/overclock_mt6789.ko"

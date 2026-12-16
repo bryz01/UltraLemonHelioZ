@@ -1,4 +1,4 @@
-# OC MT6789 (SM-A155F) — KernelSU module
+# OC MT6789 (SM-A155F / SM-A075F) — KernelSU module
 
 This module bundles an **unpatched** `overclock_mt6789.ko`. During KernelSU
 installation, `customize.sh` patches its symbol-version CRCs using the CRCs
@@ -6,19 +6,25 @@ found on the device. After that, it auto-applies a conservative overclock.
 
 ## Supported target
 
-- Device model: `SM-A155F*` (covers regional variants such as `SM-A155F/DS`)
+- Device models (space-separated globs):
+  - `SM-A155*` — Galaxy A15 4G (`SM-A155F`, `SM-A155F/DS`, regional variants)
+  - `SM-A075*` — Galaxy A07 4G (`SM-A075B` / `SM-A075F` / `SM-A075M`, `/DS`)
+- SoC: **MT6789 (Helio G99) only**, checked at install and every boot.
+  This excludes the Galaxy A07 5G (`SM-A076*`, Dimensity 6300).
 - One UI major: `9`
 
-The gate is **device model + One UI generation**, not a specific region or
-kernel build. The module therefore works across regional kernels of the same
-device/firmware generation.
+The gate is **device model + SoC + One UI generation**, not a specific region
+or kernel build. The module therefore works across regional kernels of the
+same device/firmware generation. The A07 4G shares the A15 4G's SoC and
+kernel generation but has not been independently hardware-verified.
 
 Edit `config/device_profile.sh` to change:
 
 ```sh
-EXPECTED_MODEL="SM-A155F*"
+EXPECTED_MODELS="SM-A155* SM-A075*"
 EXPECTED_ONEUI_MAJOR="9"
 REQUIRE_ONEUI=1
+REQUIRE_MT6789=1
 ```
 
 ## What happens
