@@ -47,14 +47,16 @@ For each domain the module updates:
 
 Before modifying a live LUT row, the module temporarily caps the policy to the next frequency entry and waits for the hardware performance state to leave idx0. The timeout is 50 ms.
 
-CPU targets are limited to the lower of:
+CPU targets are validated at every apply against two runtime-tunable caps (both are module parameters, so the old hard limit can be bypassed):
 
 ```text
-stock_idx0 + 60%
-2600000 KHz
+stock_idx0 + cpu_oc_max_percent %     (default: +80%)
+min(..., cpu_oc_abs_max_khz)          (default: 0 = NO absolute cap)
 ```
 
-That ceiling isn't an arbitrary safety margin — `2610000 KHz` and above is confirmed to hang on this hardware. A target of `0` restores the saved stock idx0 frequency.
+`cpu_oc_abs_max_khz=0` — the default — **bypasses the old hard-coded 2.6/2.7 GHz ceiling entirely**; only the percent cap applies. Set it back to e.g. `2704000` to restore the old behavior. The percent cap alone still bounds the target (stock +80% = 3.6 GHz little / 3.96 GHz big).
+
+⚠️ This is a bypass of a real observed limit: **frequencies at or above ~2610000 KHz are reported to hang this hardware**, and a hang requires a full power-cycle to recover. Raise targets in small steps and stress-test between each, and keep a known-good boot image. A target of `0` restores the saved stock idx0 frequency.
 
 ## Parameters
 
@@ -105,6 +107,8 @@ echo 1 > $P/gpu_oc_apply
 | `cpu_b_target_khz` | RW | Big-cluster idx0 target. `0` restores stock. |
 | `cpu_oc_apply` | RW | Write `1` to apply both CPU targets. |
 | `cpu_oc_result` | RO | Result of the last CPU apply operation. |
+| `cpu_oc_max_percent` | RW | Percent-over-stock cap (default `80`). |
+| `cpu_oc_abs_max_khz` | RW | Absolute idx0 ceiling in KHz. Default `0` = **no absolute cap** (old 2.6 GHz limit bypassed). Set `2704000` to restore the old ceiling. |
 | `cpu_ll_rep_cpu` | RO | Little-cluster representative CPU. Default `0`. |
 | `cpu_b_rep_cpu` | RO | Big-cluster representative CPU. Default `6`. |
 | `cpu_ll_min_khz` | RW | Sets `policy->min` directly for the little cluster. |
@@ -174,15 +178,30 @@ cat /sys/module/overclock_mt6789/parameters/cpu_stats_refresh
 
 Run one domain at a time. The big cluster is the lower-risk first check because the little-cluster representative is CPU 0.
 
-## CPU LUT voltage write (experimental, off by default)
+## Keeping the OC across reboots
 
-Branch history added a candidate voltage-field write (`LUT_VOLT`, bits 28:12 of the CPU LUT row) alongside the frequency write. **Live testing confirmed this corrupts CPU LUT row 0** in a way that survived a warm reboot and only cleared with a full power-off/power-on — not a struct bug, a real hardware-state problem. Samsung's actual driver never reads or writes these bits at all; what they really control on this firmware is unconfirmed.
+Module parameters do not persist across reboots — a freshly loaded module always starts at stock values, and the OC only comes back if something re-applies it at boot. Two mechanisms cover that:
 
-As of this version, voltage is **computed and logged for visibility but never written to hardware** unless you explicitly opt in:
+1. **KernelSU auto-apply (recommended).** `service.sh` loads the patched `.ko` at every boot and `apply_oc.sh` re-applies the profile from `config.sh` (`AUTO_APPLY=1`, default). Edit `config.sh`, reboot, and the new values — targets, voltage settings, and the `CPU_OC_ABS_MAX_KHZ` / `CPU_OC_MAX_PERCENT` caps — are applied automatically.
+2. **In-session reassertion.** Once applied, the 50 ms guardian thread reasserts the LUT frequency, `freq_table[0]`, policy limits, the Energy Model top state, and the LUT voltage against vendor-driver/suspend-resume reverts, so an applied OC no longer silently drops back to stock within a boot session.
+
+If the clocks still come back stock after a reboot, check the boot log before changing anything:
+
+```sh
+su -c "tail -n 80 /data/adb/modules/oc_mt6789_a155f/load.log"
+```
+
+Common causes, all logged there: the device/One UI gate failed, the bootloop guard tripped (`boot_attempts >= 2` — delete that file to retry), the kernel changed and re-patching failed, or `AUTO_APPLY=0`. A manual `insmod` without the KernelSU module will always revert on reboot by design.
+
+## CPU LUT voltage write (enabled by default)
+
+Branch history added a candidate voltage-field write (`LUT_VOLT`, bits 28:12 of the CPU LUT row) alongside the frequency write. **Live testing confirmed this can corrupt CPU LUT row 0** in a way that survived a warm reboot and only cleared with a full power-off/power-on — not a struct bug, a real hardware-state problem. Samsung's actual driver never reads or writes these bits at all; what they really control on this firmware is unconfirmed.
+
+As of this version, voltage is **written to hardware by default** (`cpu_volt_write_enable=1`), on both the one-time apply and the background 50 ms reassertion thread:
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `cpu_volt_write_enable` | `0` | **Dangerous.** `1` actually writes the computed/override voltage into LUT bits 28:12, on both the one-time apply and a background 50ms reassertion thread. Leave at `0` unless you specifically want to re-investigate this and accept the corruption risk above. |
+| `cpu_volt_write_enable` | `1` | Writes the computed/override voltage into LUT bits 28:12. Set `0` for frequency-only OC. **Risk:** the corruption above was observed with voltage writes enabled — keep the delta/absolute ceilings below in place, change one thing at a time, and know that recovery from a corrupted LUT row may need a full power-off/power-on. |
 | `cpu_volt_follow` | `1` | Derive a candidate idx0 LUT voltage when the target exceeds stock. Only reaches hardware if `cpu_volt_write_enable=1`. |
 | `cpu_ll_volt_raw` / `cpu_b_volt_raw` | `0` | Optional explicit per-cluster idx0 voltage override; `0` uses the slope derived from LUT rows 1 and 3. |
 | `cpu_volt_max_delta_raw` | `20000` | Maximum increase over the captured stock idx0 value (raw units, 100 = 1 mV). |
@@ -201,7 +220,7 @@ This kernel enforces `CONFIG_CFI_CLANG`. Every function reached through a `kalls
 
 ### What the module already checks
 
-The CPU path validates the target against the stock-frequency-derived limit and the absolute 2600 MHz ceiling, and verifies that the cluster leaves idx0 before modifying the live LUT row. The GPU PLL path uses the MediaTek frequency-hopping function for the PCW transition and never writes the PLL target synchronously from the apply parameter handler.
+The CPU path validates the target against the stock-frequency-derived percent cap and the runtime absolute ceiling (`cpu_oc_abs_max_khz`, default off/bypassed), and verifies that the cluster leaves idx0 before modifying the live LUT row. While an OC target is active, a 50 ms guardian thread reasserts the LUT frequency, `freq_table[0]`, policy limits, the Energy Model top state, and (if enabled) the LUT voltage, so a vendor-driver or suspend/resume revert is undone within one guardian period. The GPU PLL path uses the MediaTek frequency-hopping function for the PCW transition and never writes the PLL target synchronously from the apply parameter handler.
 
 None of that makes a wrong target, an incompatible kernel tree, or a vendor-driver change safe to try blind. Test changes incrementally and keep a known-good boot image.
 
@@ -211,7 +230,7 @@ None of that makes a wrong target, an incompatible kernel tree, or a vendor-driv
 - Signed GPU table patching is optional and depends on `gpufreq_get_signed_table` being available.
 - The vendor `cpufreq_mtk_mirror` layout is platform-specific (verified against Samsung's real SM-A155F 6.12 source — see commit history — but a vendor kernel change can invalidate these offsets again).
 - `cpu_stats_refresh` is manual and should be used only after confirming the normal OC path is stable.
-- CPU LUT voltage writing is off by default; see the section above.
+- CPU LUT voltage writing is **enabled** by default; see the section above. Set `cpu_volt_write_enable=0` (or `CPU_VOLT_WRITE_ENABLE=0` in `config.sh`) for frequency-only OC.
 
 ---
 
@@ -221,16 +240,24 @@ This bundles an **unpatched** `overclock_mt6789.ko`. During KernelSU installatio
 
 ## Supported target
 
-- Device model: `SM-A155F*` (covers regional variants such as `SM-A155F/DS`)
+- Device models (space-separated globs):
+  - `SM-A155*` — Galaxy A15 4G (`SM-A155F`, `SM-A155F/DS` and regional variants; excludes the 5G `A156*` models)
+  - `SM-A075*` — Galaxy A07 4G (`SM-A075B` / `SM-A075F` / `SM-A075M` and `/DS` variants)
+- SoC: **MT6789 (Helio G99) only** — verified at install time and every boot (`REQUIRE_MT6789=1`). This also excludes the Galaxy A07 **5G** (`SM-A076*`, Dimensity 6300), which has different hardware.
 - One UI major: `9`
 
-The gate is **device model + One UI generation**, not a specific region or kernel build, so it works across regional kernels of the same device/firmware generation. Edit `ksu_module/config/device_profile.sh` to change:
+The A07 4G is the same SoC as the A15 4G and, on One UI 9 (rolled out October 2026), the same 6.12.69 kernel generation, so the module's MT6789 assumptions apply unchanged. It has **not** been independently hardware-verified the way the A15 has — test incrementally and keep a known-good boot image. The rebranded A07 4G units (Galaxy M07 `SM-M075*`, Galaxy F07 `SM-E075*`) are the same hardware and can be appended to the model list if you want to cover them.
+
+The gate is **device model + SoC + One UI generation**, not a specific region or kernel build, so it works across regional kernels of the same device/firmware generation. Edit `ksu_module/config/device_profile.sh` to change:
 
 ```sh
-EXPECTED_MODEL="SM-A155F*"
+EXPECTED_MODELS="SM-A155* SM-A075*"
 EXPECTED_ONEUI_MAJOR="9"
 REQUIRE_ONEUI=1
+REQUIRE_MT6789=1
 ```
+
+> **A07 note — vermagic:** CI stamps the `.ko` with the A15's `uname -r`. Symbol CRCs are re-harvested from the device on every kernel change, and with modversions present the kernel only compares the vermagic *flags*, so the standard zip normally loads on an A07 4G running the same 6.12.69 One UI 9 generation. If `insmod` ever fails with a `version magic` error in `load.log`, rebuild with your A07's exact `uname -r` via the workflow's `kernel_release` input (see Build below).
 
 ## What happens
 
@@ -261,7 +288,7 @@ REQUIRE_ONEUI=1
 ## Default profile
 
 - GPU: `1100000 kHz @ 76250` raw (top vendor-signed OPP)
-- CPU: `2100000 kHz little / 2300000 kHz big`, frequency only (voltage write off by default — see above)
+- CPU: `2100000 kHz little / 2300000 kHz big`, with LUT voltage write **enabled** (delta/absolute ceilings still apply — see above)
 
 Edit `ksu_module/config.sh` and reboot to change it. Set `AUTO_APPLY=0` to load the module but leave clocks stock.
 

@@ -1,4 +1,4 @@
-name: Build (Galaxy A15 / One UI 9 / Linux 6.12)
+name: Build (Galaxy A15 4G / A07 4G / One UI 9 / Linux 6.12)
 
 # Builds overclock_mt6789.ko against the GKI android16-6.12 kernel using the
 # phone's own /proc/config.gz (config/a155f_6.12.69.config), then forces the
@@ -65,8 +65,8 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
             bc bison flex libssl-dev libelf-dev libdw-dev libncurses-dev \
             dwarves lz4 zstd cpio rsync python3 binutils
 

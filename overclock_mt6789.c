@@ -638,7 +638,45 @@ static int discover_cpu_policy_representatives(void)
 
 #define MAX_OC_PERCENT_OVER_STOCK  80
 
-#define MAX_OC_ABSOLUTE_KHZ  2704000U
+/*
+ * Runtime-tunable OC caps (replaces the old compile-time 2.6/2.7 GHz
+ * hard limit).
+ *
+ *   cpu_oc_max_percent      - percent over stock idx0 (default 80).
+ *   cpu_oc_abs_max_khz      - absolute ceiling in KHz; 0 = NO absolute cap,
+ *                             which is the default: the old 2.6 GHz limit
+ *                             is bypassed as requested.
+ *
+ * WARNING: frequencies at or above ~2610000 KHz are reported to hang on
+ * this hardware (a hang needs a hard power-cycle to recover). Raise in
+ * small steps, stress-test between each, and keep a known-good boot image.
+ * Set cpu_oc_abs_max_khz back to 2704000 (or lower) at any time to restore
+ * the old behavior; validation happens on every apply.
+ */
+static unsigned int cpu_oc_max_percent = MAX_OC_PERCENT_OVER_STOCK;
+static unsigned int cpu_oc_abs_max_khz; /* 0 = bypass (default) */
+module_param(cpu_oc_max_percent, uint, 0644);
+MODULE_PARM_DESC(cpu_oc_max_percent, "Max percent over stock idx0 frequency (default 80)");
+module_param(cpu_oc_abs_max_khz, uint, 0644);
+MODULE_PARM_DESC(cpu_oc_abs_max_khz, "Absolute idx0 ceiling in KHz; 0 = no absolute cap (old 2.6GHz limit bypassed). >= ~2610000 KHz is reported to hang on this hardware.");
+
+/*
+ * Keep in sync with the cap computation in patch_cluster_idx0(): the
+ * guardian thread must never reassert a target that the apply path would
+ * have refused (e.g. a target written above the cap whose apply failed
+ * with -ERANGE but whose parameter value is still set).
+ */
+static bool cpu_target_within_cap(unsigned int orig_khz, unsigned int target_khz)
+{
+	unsigned int cap_khz;
+
+	if (!target_khz)
+		return false;
+	cap_khz = orig_khz + (orig_khz * cpu_oc_max_percent) / 100;
+	if (cpu_oc_abs_max_khz && cap_khz > cpu_oc_abs_max_khz)
+		cap_khz = cpu_oc_abs_max_khz;
+	return target_khz <= cap_khz;
+}
 
 static unsigned int cpu_ll_target_khz = 0; /* exposed as cpu_little_target_khz */
 static unsigned int cpu_b_target_khz  = 0; /* exposed as cpu_big_target_khz */
@@ -700,7 +738,7 @@ static unsigned int cpu_volt_follow = 1;
  * the candidate voltage either way, for visibility, but the MMIO write
  * itself is gated on this flag.
  */
-static unsigned int cpu_volt_write_enable;
+static unsigned int cpu_volt_write_enable = 1;
 static unsigned int cpu_volt_max_delta_raw = CPU_VOLT_DELTA_DEFAULT;
 static unsigned int cpu_volt_abs_max_raw = CPU_VOLT_ABS_DEFAULT;
 static unsigned int cpu_ll_volt_raw;
@@ -746,7 +784,7 @@ static int cpu_policy_index(unsigned int rep_cpu)
 module_param(cpu_volt_follow, uint, 0644);
 MODULE_PARM_DESC(cpu_volt_follow, "1=derive idx0 LUT voltage above stock; 0=frequency-only unless explicit voltage is set");
 module_param(cpu_volt_write_enable, uint, 0644);
-MODULE_PARM_DESC(cpu_volt_write_enable, "DANGEROUS, default 0: actually write the computed/override voltage into LUT bits 28:12. Confirmed to corrupt CPU LUT row 0 until a full power-off/power-on on at least one device. Leave at 0 unless you know what those bits do on your exact firmware.");
+MODULE_PARM_DESC(cpu_volt_write_enable, "1 (DEFAULT, ENABLED): write the computed/override voltage into LUT bits 28:12. 0 = frequency-only. WARNING: live testing on one device showed this can corrupt CPU LUT row 0 until a full power-off/power-on; Samsung's own driver never writes these bits. Keep cpu_volt_max_delta_raw/cpu_volt_abs_max_raw ceilings in place and change one thing at a time.");
 module_param(cpu_volt_max_delta_raw, uint, 0644);
 MODULE_PARM_DESC(cpu_volt_max_delta_raw, "Maximum LUT voltage increase over stock, raw mV*100; default +200mV");
 module_param(cpu_volt_abs_max_raw, uint, 0644);
@@ -904,9 +942,9 @@ static int patch_cluster_idx0(unsigned int rep_cpu, unsigned int target_khz,
 	if (target_khz == 0) {
 		use_khz = *orig_khz;
 	} else {
-		cap_khz = *orig_khz + (*orig_khz * MAX_OC_PERCENT_OVER_STOCK) / 100;
-		if (cap_khz > MAX_OC_ABSOLUTE_KHZ)
-			cap_khz = MAX_OC_ABSOLUTE_KHZ;
+		cap_khz = *orig_khz + (*orig_khz * cpu_oc_max_percent) / 100;
+		if (cpu_oc_abs_max_khz && cap_khz > cpu_oc_abs_max_khz)
+			cap_khz = cpu_oc_abs_max_khz;
 		if (target_khz > cap_khz) {
 			cpufreq_cpu_put(policy);
 			return -ERANGE;
@@ -972,13 +1010,13 @@ static int patch_cluster_idx0(unsigned int rep_cpu, unsigned int target_khz,
 		      FIELD_PREP(LUT_VOLT, new_volt);
 	} else {
 		/*
-		 * Default, safe path: touch only the frequency bits. Whatever
-		 * was already in the other bits (voltage field or otherwise)
-		 * is preserved exactly as read -- this is what Samsung's own
-		 * driver does, and what cleared a reproducible LUT-row-0
-		 * corruption in testing. new_volt is still computed/logged
-		 * above for visibility; it is just not written to hardware
-		 * unless cpu_volt_write_enable=1.
+		 * Frequency-only path (cpu_volt_write_enable=0): touch only
+		 * the frequency bits. Whatever was already in the other bits
+		 * (voltage field or otherwise) is preserved exactly as read --
+		 * this is what Samsung's own driver does, and what cleared a
+		 * reproducible LUT-row-0 corruption in testing. new_volt is
+		 * still computed/logged above for visibility; it is just not
+		 * written to hardware while write-enable is 0.
 		 */
 		raw = (raw & ~LUT_FREQ) | FIELD_PREP(LUT_FREQ, use_khz / 1000);
 	}
@@ -1317,6 +1355,55 @@ static void guardian_reassert_voltage(struct cpufreq_policy *policy,
 			    rep_cpu, now, want, want);
 }
 
+/*
+ * Reassert the idx0 LUT frequency when hardware has drifted back to stock
+ * (vendor driver re-init, suspend/resume, EEM/SVS paths, etc.). This is
+ * the frequency-side counterpart of guardian_reassert_voltage() and is what
+ * keeps an applied CPU OC from silently reverting to stock during a boot
+ * session.
+ *
+ * The frequency field is only written while the cluster is off idx0 --
+ * editing a live LUT row is exactly what the apply path quiesces for, so
+ * reuse quiesce_off_idx0() rather than open-coding a riskier write. If the
+ * cluster will not leave idx0 within the timeout, skip this cycle; the
+ * 50ms guardian period retries automatically. Software mirrors (freq_table,
+ * policy limits, EM) are fixed separately by the caller under rwsem.
+ */
+static void guardian_reassert_freq(struct cpufreq_policy *policy,
+				   unsigned int rep_cpu, unsigned int target_khz)
+{
+	struct cpufreq_mtk_mirror *c;
+	struct freq_qos_request qos_req;
+	unsigned int now_mhz;
+	u32 raw;
+	int ret;
+
+	if (!policy->driver_data || !policy->freq_table)
+		return;
+	c = policy->driver_data;
+
+	raw = readl_relaxed(c->reg_bases[REG_FREQ_LUT_TABLE]);
+	now_mhz = FIELD_GET(LUT_FREQ, raw);
+	if (now_mhz == target_khz / 1000U)
+		return;
+
+	ret = quiesce_off_idx0(policy, c, &qos_req);
+	if (ret == -ETIMEDOUT) {
+		pr_warn_ratelimited("oc_mt6789: cpu%u still at idx0; LUT freq %uMHz != target %uMHz, will retry\n",
+				    rep_cpu, now_mhz, target_khz / 1000U);
+		return;
+	}
+	if (ret)
+		return;
+
+	raw = readl_relaxed(c->reg_bases[REG_FREQ_LUT_TABLE]);
+	raw = (raw & ~LUT_FREQ) | FIELD_PREP(LUT_FREQ, target_khz / 1000U);
+	writel_relaxed(raw, c->reg_bases[REG_FREQ_LUT_TABLE]);
+	freq_qos_remove_request(&qos_req);
+	pr_warn_ratelimited("oc_mt6789: cpu%u idx0 LUT freq drifted to %uMHz; reasserted %uMHz\n",
+			    rep_cpu, now_mhz, target_khz / 1000U);
+}
+
 static void guardian_check_one(unsigned int rep_cpu, unsigned int target_khz,
 			       unsigned int orig_khz, bool have_orig,
 			       unsigned int requested_min)
@@ -1326,6 +1413,16 @@ static void guardian_check_one(unsigned int rep_cpu, unsigned int target_khz,
 
 	int policy_idx = cpu_policy_index(rep_cpu);
 	bool voltage_guard_active = false;
+	bool oc_active;
+
+	/*
+	 * Only reassert an OC target that passes the same caps the apply
+	 * path enforces; a rejected target (apply failed with -ERANGE but
+	 * the parameter still holds the value) must never reach hardware
+	 * from this thread.
+	 */
+	oc_active = have_orig && target_khz &&
+		    cpu_target_within_cap(orig_khz, target_khz);
 
 	/* Do not touch cpufreq policy locks when no guard is configured.
 	 * The guardian thread runs even with OC disabled; keep the idle path
@@ -1340,24 +1437,37 @@ static void guardian_check_one(unsigned int rep_cpu, unsigned int target_khz,
 		else if (rep_cpu == cpu_b_rep_cpu)
 			voltage_guard_active = g_b_voltage_active;
 	}
-	if (!(have_orig && target_khz) && !requested_min &&
+	if (!oc_active && !requested_min &&
 	    !voltage_guard_active)
 		return;
-
-	/* Kept in the signature for compatibility with the existing call path. */
-	(void)orig_khz;
 
 	policy = cpufreq_cpu_get(rep_cpu);
 	if (!policy)
 		return;
 
+	/*
+	 * Hardware-side frequency reassert first: it may sleep inside
+	 * quiesce_off_idx0(), so policy->rwsem must NOT be held yet (the
+	 * apply path quiesces without the rwsem for the same reason).
+	 */
+	if (oc_active)
+		guardian_reassert_freq(policy, rep_cpu, target_khz);
+
 	down_write(&policy->rwsem);
 
-	if (have_orig && target_khz) {
+	if (oc_active) {
 		if (policy->max != target_khz)
 			policy->max = target_khz;
 		if (policy->cpuinfo.max_freq != target_khz)
 			policy->cpuinfo.max_freq = target_khz;
+		if (policy->freq_table &&
+		    policy->freq_table[0].frequency != target_khz) {
+			pr_warn_ratelimited("oc_mt6789: cpu%u freq_table[0] reverted to %u KHz; reasserted %u KHz\n",
+					    rep_cpu,
+					    policy->freq_table[0].frequency,
+					    target_khz);
+			policy->freq_table[0].frequency = target_khz;
+		}
 	}
 
 	if (requested_min) {
@@ -1374,6 +1484,11 @@ static void guardian_check_one(unsigned int rep_cpu, unsigned int target_khz,
 
 	guardian_reassert_voltage(policy, rep_cpu);
 	up_write(&policy->rwsem);
+
+	/* Keep the Energy Model top state matching the OC target too. */
+	if (oc_active)
+		patch_em_table(rep_cpu, target_khz);
+
 	cpufreq_cpu_put(policy);
 }
 
@@ -2009,8 +2124,12 @@ static int __init oc_mt6789_init(void)
 		pr_warn("oc_mt6789: CPU policy auto-discovery failed; CPU OC apply will fail safely until policies are available\n");
 
 	pr_info("overclock_mt6789: init (GPU working_table patch + CPU cpufreq-hw LUT patch)\n");
-	pr_info("oc_mt6789: CPU safety cap = stock +%d%%, %uMHz absolute ceiling (whichever is lower); raise in small steps and stress-test between each\n",
-		MAX_OC_PERCENT_OVER_STOCK, MAX_OC_ABSOLUTE_KHZ / 1000);
+	if (cpu_oc_abs_max_khz)
+		pr_info("oc_mt6789: CPU safety cap = stock +%u%%, %uMHz absolute ceiling (whichever is lower); raise in small steps and stress-test between each\n",
+			cpu_oc_max_percent, cpu_oc_abs_max_khz / 1000);
+	else
+		pr_info("oc_mt6789: CPU safety cap = stock +%u%% only; absolute ceiling DISABLED (old 2.6GHz limit bypassed) - frequencies >= ~2610000 KHz are reported to hang on this hardware\n",
+			cpu_oc_max_percent);
 
 	ret = register_pm_notifier(&oc_mt6789_pm_nb);
 	if (ret)

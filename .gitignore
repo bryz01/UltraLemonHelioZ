@@ -1,0 +1,11 @@
+# Build artifacts (produced by `make` / `make package` / CI)
+*.ko
+*.zip
+build-info.txt
+
+# Kernel build debris, if a KDIR is ever pointed inside the repo
+Module.symvers
+modules.order
+*.mod
+*.mod.c
+.*.cmd
