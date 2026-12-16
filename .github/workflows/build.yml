@@ -65,8 +65,8 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
             bc bison flex libssl-dev libelf-dev libdw-dev libncurses-dev \
             dwarves lz4 zstd cpio rsync python3 binutils
 
